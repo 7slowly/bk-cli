@@ -21,6 +21,7 @@
 package skillsource
 
 import (
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -32,6 +33,7 @@ import (
 
 const (
 	KindHub    = "skillhub"
+	KindAIDev  = "aidev"
 	KindLocal  = "local"
 	KindZIP    = "zip"
 	KindGitHub = "github"
@@ -45,11 +47,13 @@ var (
 )
 
 // Source is a parsed source. Location is a canonical GitHub clone URL, an
-// absolute local path, or a hub ID. StableID excludes credentials and revisions.
+// absolute local path, a hub ID, or an AIDev skill_code. StableID excludes
+// credentials and revisions. SpaceID is optionally set for AIDev sources.
 // A tree URL without --ref is resolved only by FetchGitHub, not by Parse.
 type Source struct {
 	Kind     string
 	Location string
+	SpaceID  string
 	Ref      string
 	Subdir   string
 	StableID string
@@ -77,6 +81,12 @@ func Parse(input, ref string) (Source, error) {
 		}
 		return parseLocal(input)
 	}
+	if strings.HasPrefix(input, "aidev:") {
+		if ref != "" {
+			return Source{}, fmt.Errorf("--ref is supported only for GitHub sources")
+		}
+		return parseAIDev(strings.TrimPrefix(input, "aidev:"))
+	}
 	if strings.HasPrefix(input, "skillhub:") || !strings.ContainsAny(input, "/:\\") {
 		id := strings.TrimPrefix(input, "skillhub:")
 		if !hubIDPattern.MatchString(id) || strings.Contains(id, "..") || strings.HasSuffix(id, ".") {
@@ -90,6 +100,57 @@ func Parse(input, ref string) (Source, error) {
 		return Source{Kind: KindHub, Location: id, StableID: "skillhub:" + id}, nil
 	}
 	return parseGitHub(input, ref)
+}
+
+// ParseStableID converts a persisted tracking metadata source ID back into a Source.
+func ParseStableID(stableID string) (Source, error) {
+	switch {
+	case strings.HasPrefix(stableID, "aidev:"), strings.HasPrefix(stableID, "skillhub:"):
+		return Parse(stableID, "")
+	case strings.HasPrefix(stableID, "local:"):
+		raw := strings.TrimPrefix(stableID, "local:")
+		if !filepath.IsAbs(raw) {
+			return Source{}, fmt.Errorf("tracked local source must be an absolute path")
+		}
+		return Parse(raw, "")
+	case strings.HasPrefix(stableID, "github:"):
+		return Parse(strings.TrimPrefix(stableID, "github:"), "")
+	default:
+		return Source{}, fmt.Errorf("unsupported tracked source %q", stableID)
+	}
+}
+
+func parseAIDev(spec string) (Source, error) {
+	const usage = "invalid AIDev skill specifier; use aidev:<skill_code> or aidev:<space_id>/<skill_code>"
+	if spec == "" || strings.Contains(spec, "\\") {
+		return Source{}, errors.New(usage)
+	}
+	var spaceID, skillCode string
+	if strings.Contains(spec, "/") {
+		parts := strings.Split(spec, "/")
+		if len(parts) != 2 || !validAIDevIdentifier(parts[0]) || !validAIDevIdentifier(parts[1]) {
+			return Source{}, errors.New(usage)
+		}
+		spaceID, skillCode = parts[0], parts[1]
+	} else {
+		if !validAIDevIdentifier(spec) {
+			return Source{}, errors.New("invalid AIDev skill_code")
+		}
+		skillCode = spec
+	}
+	if len(skillCode) > 64 {
+		return Source{}, errors.New("invalid AIDev skill_code: exceeds 64 characters")
+	}
+	return Source{
+		Kind:     KindAIDev,
+		Location: skillCode,
+		SpaceID:  spaceID,
+		StableID: "aidev:" + skillCode,
+	}, nil
+}
+
+func validAIDevIdentifier(value string) bool {
+	return hubIDPattern.MatchString(value) && !strings.Contains(value, "..") && !strings.HasSuffix(value, ".")
 }
 
 func parseLocal(input string) (Source, error) {

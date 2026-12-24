@@ -46,13 +46,17 @@ const (
 	// MetadataFilename is reserved at every depth in incoming packages.
 	MetadataFilename = ".bk-cli-install.json"
 	StatusInstalled  = "installed"
+	StatusUpdated    = "updated"
 	StatusUnchanged  = "unchanged"
 )
 
 var (
-	ErrInvalidPackage = errors.New("invalid skill package")
-	ErrTargetExists   = errors.New("target exists")
-	ErrUnsafePath     = errors.New("unsafe filesystem path")
+	ErrInvalidPackage  = errors.New("invalid skill package")
+	ErrTargetExists    = errors.New("target exists")
+	ErrUnsafePath      = errors.New("unsafe filesystem path")
+	ErrLocallyModified = errors.New("installed skill has local modifications")
+	ErrSourceMismatch  = errors.New("installed skill comes from a different source")
+	ErrNotTracked      = errors.New("installed skill is not tracked")
 )
 
 // Package owns an immutable disk snapshot. Call Close to release it.
@@ -60,15 +64,16 @@ var (
 // Methods may be called concurrently, but callers must serialize writes to the
 // same target directory across packages and processes.
 type Package struct {
-	Name     string
-	Files    int
-	Hash     string
-	mu       sync.Mutex
-	snapshot *os.File
-	entries  []entry
-	name     string
-	hash     string
-	files    int
+	Name       string
+	Files      int
+	Hash       string
+	mu         sync.Mutex
+	snapshot   *os.File
+	entries    []entry
+	name       string
+	hash       string
+	files      int
+	normalized bool
 }
 
 // Result describes a completed operation. Extract leaves Status empty; Install
@@ -102,29 +107,41 @@ func invalid(format string, args ...any) error {
 	return fmt.Errorf("%w: %s", ErrInvalidPackage, fmt.Sprintf(format, args...))
 }
 
+func openZipFile(filename string) (*os.File, *zip.Reader, error) {
+	f, err := openRegular(filename)
+	if err != nil {
+		return nil, nil, err
+	}
+	info, err := f.Stat()
+	if err != nil {
+		_ = f.Close()
+		return nil, nil, err
+	}
+	if info.Size() > MaxDownloadSize {
+		_ = f.Close()
+		return nil, nil, invalid("archive exceeds %d bytes", MaxDownloadSize)
+	}
+	z, err := zip.NewReader(f, info.Size())
+	if err != nil {
+		_ = f.Close()
+		return nil, nil, invalid("read zip: %v", err)
+	}
+	if len(z.File) == 0 || len(z.File) > MaxFiles {
+		_ = f.Close()
+		return nil, nil, invalid("archive entry count must be between 1 and %d", MaxFiles)
+	}
+	return f, z, nil
+}
+
 // OpenZip validates every archive entry and reads every file (including CRC
 // checks) before returning. The archive must have exactly one top directory,
 // whose SKILL.md frontmatter names that directory and has a description.
 func OpenZip(filename string) (*Package, error) {
-	f, err := openRegular(filename)
+	f, z, err := openZipFile(filename)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = f.Close() }()
-	info, err := f.Stat()
-	if err != nil {
-		return nil, err
-	}
-	if info.Size() > MaxDownloadSize {
-		return nil, invalid("archive exceeds %d bytes", MaxDownloadSize)
-	}
-	z, err := zip.NewReader(f, info.Size())
-	if err != nil {
-		return nil, invalid("read zip: %v", err)
-	}
-	if len(z.File) == 0 || len(z.File) > MaxFiles {
-		return nil, invalid("archive entry count must be between 1 and %d", MaxFiles)
-	}
 	b, err := newBuilder()
 	if err != nil {
 		return nil, err
@@ -194,6 +211,140 @@ func OpenZip(filename string) (*Package, error) {
 	return p, nil
 }
 
+// OpenZipNormalized validates a zip archive whose contents may be laid out
+// either flat at the archive root or under a single top-level directory, and
+// assigns targetName as the resulting package name. All path, symlink, size,
+// entry-count, and reserved-file safety invariants remain enforced.
+func OpenZipNormalized(filename, targetName string) (*Package, error) {
+	if targetName == "" || strings.Contains(targetName, "/") {
+		return nil, invalid("target skill name must be a single safe path component")
+	}
+	if _, err := safePackagePath(targetName, false); err != nil {
+		return nil, err
+	}
+	f, z, err := openZipFile(filename)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	stripPrefix, canonicalSkillMD, err := detectNormalizedZipLayout(z.File)
+	if err != nil {
+		return nil, err
+	}
+	b, err := newBuilder()
+	if err != nil {
+		return nil, err
+	}
+	ok := false
+	defer func() {
+		if !ok {
+			_ = b.p.Close()
+		}
+	}()
+	var expanded, compressed uint64
+	for _, file := range z.File {
+		mode := file.Mode()
+		name, _ := safePackagePath(file.Name, mode.IsDir())
+		if mode.Type() != 0 && mode.Type() != fs.ModeDir {
+			return nil, invalid("special file %q", file.Name)
+		}
+		if file.UncompressedSize64 > uint64(MaxExpandedSize)-expanded {
+			return nil, invalid("expanded archive exceeds %d bytes", MaxExpandedSize)
+		}
+		if file.CompressedSize64 > uint64(MaxDownloadSize)-compressed {
+			return nil, invalid("compressed archive exceeds %d bytes", MaxDownloadSize)
+		}
+		expanded += file.UncompressedSize64
+		compressed += file.CompressedSize64
+		if stripPrefix != "" && name == strings.TrimSuffix(stripPrefix, "/") {
+			if file.UncompressedSize64 != 0 {
+				return nil, invalid("directory contains data")
+			}
+			continue
+		}
+		rel := strings.TrimPrefix(name, stripPrefix)
+		if rel == canonicalSkillMD {
+			rel = "SKILL.md"
+		}
+		reader, err := file.Open()
+		if err != nil {
+			return nil, invalid("open %q: %v", file.Name, err)
+		}
+		addErr := b.add(rel, mode, reader)
+		closeErr := reader.Close()
+		if addErr != nil {
+			return nil, addErr
+		}
+		if closeErr != nil {
+			return nil, invalid("close %q: %v", file.Name, closeErr)
+		}
+	}
+	p, err := b.finishNormalized(targetName)
+	if err != nil {
+		return nil, err
+	}
+	p.normalized = true
+	ok = true
+	return p, nil
+}
+
+func detectNormalizedZipLayout(files []*zip.File) (stripPrefix, canonicalSkillMD string, err error) {
+	var (
+		topDirs      = make(map[string]bool)
+		hasRootFile  bool
+		rootExactMD  bool
+		rootFoldedMD string
+		subExactMD   bool
+		subFoldedMD  string
+	)
+	for _, file := range files {
+		mode := file.Mode()
+		name, pathErr := safePackagePath(file.Name, mode.IsDir())
+		if pathErr != nil {
+			return "", "", pathErr
+		}
+		parts := strings.SplitN(name, "/", 2)
+		if len(parts) == 1 {
+			if mode.IsDir() {
+				topDirs[parts[0]] = true
+			} else {
+				hasRootFile = true
+				if parts[0] == "SKILL.md" {
+					rootExactMD = true
+				} else if strings.EqualFold(parts[0], "SKILL.md") && rootFoldedMD == "" {
+					rootFoldedMD = parts[0]
+				}
+			}
+			continue
+		}
+		topDirs[parts[0]] = true
+		if !mode.IsDir() && !strings.Contains(parts[1], "/") {
+			if parts[1] == "SKILL.md" {
+				subExactMD = true
+			} else if strings.EqualFold(parts[1], "SKILL.md") && subFoldedMD == "" {
+				subFoldedMD = parts[1]
+			}
+		}
+	}
+	if rootExactMD {
+		return "", "", nil
+	}
+	if rootFoldedMD != "" {
+		return "", rootFoldedMD, nil
+	}
+	if !hasRootFile && len(topDirs) == 1 {
+		for top := range topDirs {
+			if subExactMD {
+				return top + "/", "", nil
+			}
+			if subFoldedMD != "" {
+				return top + "/", subFoldedMD, nil
+			}
+		}
+	}
+	return "", "", invalid("archive must contain SKILL.md at root or under a single top directory")
+}
+
 // OpenLocal snapshots the entire directory, including references, scripts,
 // assets and empty directories. Name comes from SKILL.md, independent of the
 // source basename. Existing user directory ancestors may be symlinks; package
@@ -234,6 +385,7 @@ func OpenLocal(dir string) (*Package, error) {
 type snapshotOptions struct {
 	excludeMetadata bool
 	excludeGit      bool
+	normalized      bool
 }
 
 func snapshotLocal(root *os.Root, name string, options snapshotOptions) (*Package, error) {
@@ -324,7 +476,12 @@ func snapshotLocal(root *os.Root, name string, options snapshotOptions) (*Packag
 	if err := walk(root, ""); err != nil {
 		return nil, err
 	}
-	p, err := b.finish()
+	var p *Package
+	if options.normalized {
+		p, err = b.finishNormalized(name)
+	} else {
+		p, err = b.finish()
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -421,6 +578,21 @@ func (b *builder) finish() (*Package, error) {
 	if b.p.name != "" && b.p.name != name {
 		return nil, invalid("frontmatter name must equal directory %q", b.p.name)
 	}
+	return b.finalize(name)
+}
+
+func (b *builder) finishNormalized(targetName string) (*Package, error) {
+	skill, exists := b.paths["SKILL.md"]
+	if !exists || skill.mode.IsDir() {
+		return nil, invalid("missing regular SKILL.md")
+	}
+	if skill.size == 0 {
+		return nil, invalid("SKILL.md must not be empty")
+	}
+	return b.finalize(targetName)
+}
+
+func (b *builder) finalize(name string) (*Package, error) {
 	b.p.name = name
 	for _, e := range b.paths {
 		b.p.entries = append(b.p.entries, e)

@@ -19,8 +19,10 @@
 package cmd
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -30,6 +32,7 @@ import (
 	"github.com/TencentBlueKing/bk-cli/internal/output"
 	"github.com/TencentBlueKing/bk-cli/internal/skillpkg"
 	"github.com/TencentBlueKing/bk-cli/internal/skillsource"
+	syslib "github.com/TencentBlueKing/bk-cli/internal/system"
 	systemcmd "github.com/TencentBlueKing/bk-cli/internal/systemcmd"
 )
 
@@ -43,18 +46,22 @@ func newSkillsInstallCmd(deps systemcmd.BuildDeps) *cobra.Command {
 	var opts skillInstallOptions
 	cmd := &cobra.Command{
 		Use:   "install <source>",
-		Short: "Install a complete Skill from marketplace, GitHub or a local directory/zip",
+		Short: "Install a complete Skill from AIDev, marketplace, GitHub or a local directory/zip",
 		Args:  cobra.ExactArgs(1),
 		Long: `Copy a complete Skill into an agent directory, without executing its scripts.
 Default: project .agents/skills (user ~/.agents/skills with -g). Codex, Cursor,
 Gemini CLI and GitHub Copilot share this location. Use --agent claude-code for
-.claude/skills, -g for user scope, or --dir for a custom parent directory.
+.claude/skills, --agent openclaw for .openclaw/skills, -g for user scope, or
+--dir for a custom parent directory.
 Multiple skills require --skill. Names take priority over bare directory aliases;
 use --skill ./path to select a directory explicitly, or --skill . for the root.
 The installer records its own source/version/hash, skips identical installations,
-and requires --force for different sources or modified files. It does not restore
-or update upstream skills-lock.json files. --copy is accepted; all installs copy.`,
-		Example: `  bk-cli skills install skillhub:p_bk-apigateway-skill-creator --agent codex
+and requires --force for different sources or modified files. Use ` + "`skills update`" + `
+for safe same-source upgrades. It does not restore or update upstream
+skills-lock.json files. --copy is accepted; all installs copy.`,
+		Example: `  bk-cli skills install aidev:my-skill --agent cursor
+  bk-cli skills install aidev:my-skill --agent openclaw -g
+  bk-cli skills install skillhub:p_bk-apigateway-skill-creator --agent codex
   bk-cli skills install TencentBlueKing/bk-cli --skill bk-cli-shared --agent claude-code
   bk-cli skills install ./downloaded.zip --dir ./agent-skills
   bk-cli --dry-run skills install ./local-skill -g`,
@@ -84,7 +91,7 @@ or update upstream skills-lock.json files. --copy is accepted; all installs copy
 				return skillError(err, false)
 			}
 		}
-		if dryRun && source.Kind != skillsource.KindHub {
+		if dryRun && source.Kind != skillsource.KindHub && source.Kind != skillsource.KindAIDev {
 			return output.WriteCommandEnvelope(
 				cmd,
 				&output.Envelope{
@@ -124,6 +131,9 @@ or update upstream skills-lock.json files. --copy is accepted; all installs copy
 				"state":       result.Status,
 				"overwritten": result.Overwritten,
 			}, nil
+		}
+		if source.Kind == skillsource.KindAIDev {
+			return executeAIDevInstall(cmd, deps, source, target, opts, install)
 		}
 		if source.Kind == skillsource.KindHub {
 			runtime, err := systemcmd.ResolveRuntime(deps)
@@ -190,7 +200,7 @@ or update upstream skills-lock.json files. --copy is accepted; all installs copy
 		&opts.agent,
 		"agent",
 		"",
-		"Target agent: codex, cursor, gemini-cli, github-copilot or claude-code; default .agents/skills",
+		"Target agent: codex, cursor, gemini-cli, github-copilot, claude-code or openclaw; default .agents/skills",
 	)
 	cmd.Flags().BoolVarP(&opts.global, "global", "g", false, "Use user scope instead of project scope")
 	cmd.Flags().StringVar(&opts.dir, "dir", "", "Custom parent directory (exclusive with --agent/--global)")
@@ -264,10 +274,12 @@ func installDirectory(opts skillInstallOptions) (string, error) {
 	case "", "codex", "cursor", "gemini-cli", "github-copilot":
 	case "claude-code":
 		relative = ".claude/skills"
+	case "openclaw":
+		relative = ".openclaw/skills"
 	default:
 		return "", output.UserError(
 			"invalid_argument",
-			"--agent must be codex, cursor, gemini-cli, github-copilot or claude-code",
+			"--agent must be codex, cursor, gemini-cli, github-copilot, claude-code or openclaw",
 			"Use --dir for another agent",
 		)
 	}
@@ -303,13 +315,27 @@ func resolveInstallSource(cmd *cobra.Command, input string, opts skillInstallOpt
 		return skillsource.Source{}, output.UserError(
 			"invalid_source",
 			err.Error(),
-			"Use skillhub:<id>, owner/repo, a GitHub URL, or a local directory/zip",
+			"Use aidev:<skill_code>, skillhub:<id>, owner/repo, a GitHub URL, or a local directory/zip",
 		)
 	}
 	if source.Kind == skillsource.KindHub && cmd.Flags().Changed("skill") {
 		return skillsource.Source{}, output.UserError(
 			"invalid_argument",
 			"--skill is not supported for SkillHub sources; each download contains one Skill",
+			"",
+		)
+	}
+	if source.Kind == skillsource.KindAIDev && cmd.Flags().Changed("skill") {
+		return skillsource.Source{}, output.UserError(
+			"invalid_argument",
+			"--skill is not supported for AIDev sources; each skill_code identifies one Skill",
+			"",
+		)
+	}
+	if source.Kind == skillsource.KindAIDev && opts.version != "" {
+		return skillsource.Source{}, output.UserError(
+			"invalid_argument",
+			"--version is not yet supported for AIDev sources; omit it to install the latest version",
 			"",
 		)
 	}
@@ -327,13 +353,132 @@ func resolveInstallSource(cmd *cobra.Command, input string, opts skillInstallOpt
 			"",
 		)
 	}
-	if source.Kind != skillsource.KindHub &&
+	if source.Kind != skillsource.KindHub && source.Kind != skillsource.KindAIDev &&
 		(cmd.Flags().Changed("stage") || cmd.Flags().Changed("header")) {
 		return skillsource.Source{}, output.UserError(
 			"invalid_argument",
-			"--stage and --header are only supported for marketplace sources",
+			"--stage and --header are only supported for marketplace and AIDev sources",
 			"",
 		)
 	}
 	return source, nil
+}
+
+func executeAIDevInstall(
+	cmd *cobra.Command,
+	deps systemcmd.BuildDeps,
+	source skillsource.Source,
+	target string,
+	opts skillInstallOptions,
+	install func(*skillpkg.Package, string) (any, error),
+) error {
+	runtime, err := systemcmd.ResolveRuntime(deps)
+	if err != nil {
+		return err
+	}
+	if runtime.DryRun {
+		spec, specErr := skillsource.PreviewAIDevListSpec(source.SpaceID, source.Location, opts.stage, opts.headers)
+		if specErr != nil {
+			return output.SystemError("request_error", specErr.Error(), "")
+		}
+		plan := map[string]any{
+			"source":     source.StableID,
+			"skill_code": source.Location,
+			"dir":        target,
+			"mode":       "copy",
+		}
+		if source.SpaceID != "" {
+			plan["space_id"] = source.SpaceID
+		}
+		return systemcmd.ExecuteRequest(cmd, runtime, "skills install", spec, func(env *output.Envelope) error {
+			env.Data = plan
+			return nil
+		})
+	}
+	pkg, version, err := acquireAIDevPackage(cmd.Context(), runtime, source, opts.stage, opts.headers)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = pkg.Close() }()
+	data, err := install(pkg, version)
+	if err != nil {
+		return err
+	}
+	return output.WriteCommandEnvelope(cmd, output.SuccessData(data))
+}
+
+func acquireAIDevPackage(
+	ctx context.Context,
+	runtime *syslib.Runtime,
+	source skillsource.Source,
+	stage string,
+	headers []string,
+) (*skillpkg.Package, string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	client := skillsource.NewGatewayAIDevClient(runtime, stage, headers)
+	artifact, err := skillsource.FetchAIDev(ctx, client, source, skillsource.AIDevFetchOptions{
+		Download: skillsource.ArchiveDownloadOptions{
+			AllowInsecureHTTP:  runtime.Insecure,
+			InsecureSkipVerify: runtime.Insecure,
+		},
+	})
+	if err != nil {
+		return nil, "", mapAIDevFetchError(err)
+	}
+	defer artifact.Cleanup()
+	pkg, err := skillpkg.OpenZipNormalized(artifact.ZipPath, source.Location)
+	if err != nil {
+		return nil, "", skillError(err, false)
+	}
+	return pkg, artifact.Version, nil
+}
+
+func mapAIDevFetchError(err error) error {
+	var cliErr *output.CLIError
+	if errors.As(err, &cliErr) {
+		return err
+	}
+	if errors.Is(err, skillsource.ErrAIDevSkillNotFound) {
+		return output.UserError(
+			"skill_not_found",
+			err.Error(),
+			"Check skill_code and space permissions with `bk-cli aidev list_skills`",
+		)
+	}
+	if errors.Is(err, skillsource.ErrAIDevSkillAmbiguous) {
+		return output.UserError(
+			"skill_selection_required",
+			err.Error(),
+			"Specify aidev:<space_id>/<skill_code>",
+		)
+	}
+	if errors.Is(err, skillsource.ErrUnsafeDownloadURL) {
+		return output.SystemError(
+			"unsafe_download_url",
+			err.Error(),
+			"Ensure AIDev returns an HTTPS download URL; use --insecure only in trusted test environments",
+		)
+	}
+	var apiErr *skillsource.AIDevAPIError
+	if errors.As(err, &apiErr) {
+		if apiErr.Status >= http.StatusBadRequest && apiErr.Status < http.StatusInternalServerError {
+			return output.UserError(
+				"aidev_api_error",
+				apiErr.Error(),
+				"Check context, credentials, and AIDev space permissions",
+			)
+		}
+		return output.SystemError(
+			"aidev_api_error",
+			apiErr.Error(),
+			"Check AIDev gateway status and network connectivity",
+		)
+	}
+	return output.SystemError(
+		"skill_source_error",
+		err.Error(),
+		"Check network connectivity and AIDev storage access",
+	)
 }
