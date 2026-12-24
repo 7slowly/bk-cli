@@ -61,7 +61,9 @@ func newSkillsCmd(deps systemcmd.BuildDeps) *cobra.Command {
 		Short: "Read guidance, search/download the marketplace, and install Skills from multiple sources",
 		Long: `List/read inspect usage guidance embedded in this CLI build, without requests.
 Search/download access the API gateway Skill marketplace. Install places a full
-skill from skillhub:<id>, GitHub or a local directory/zip into an agent directory.
+skill from aidev:<skill_code>, skillhub:<id>, GitHub or a local directory/zip
+into an agent directory. Update refreshes tracked installations in place without
+overwriting local edits unless --force is given.
 
 The embedded content is versioned with this CLI build, so agents can inspect the
 matching command usage guidance without downloading files separately.
@@ -72,11 +74,18 @@ Examples:
   bk-cli skills read bk-cli-shared/references/api-debug.md
   bk-cli skills search --keyword monitor
   bk-cli skills download --skill_id p_bk-apigateway-skill-creator
-  bk-cli skills install skillhub:p_bk-apigateway-skill-creator --agent codex`,
+  bk-cli skills install aidev:my-skill --agent cursor
+  bk-cli skills install skillhub:p_bk-apigateway-skill-creator --agent codex
+  bk-cli skills update my-skill --agent cursor`,
 	}
 	cmd.AddCommand(newSkillsListCmd())
 	cmd.AddCommand(newSkillsReadCmd())
-	cmd.AddCommand(newSkillsSearchCmd(deps), newSkillsDownloadCmd(deps), newSkillsInstallCmd(deps))
+	cmd.AddCommand(
+		newSkillsSearchCmd(deps),
+		newSkillsDownloadCmd(deps),
+		newSkillsInstallCmd(deps),
+		newSkillsUpdateCmd(deps),
+	)
 	return cmd
 }
 

@@ -373,3 +373,79 @@ func skillError(err error, downloaded bool) error {
 	}
 	return output.PrintError(exitCode, code, err.Error(), hint)
 }
+
+type acquiredMarketPackage struct {
+	pkg     *skillpkg.Package
+	version string
+}
+
+func acquireMarketPackage(
+	runtime *syslib.Runtime,
+	id, stage string,
+	headers []string,
+) (*skillpkg.Package, string, error) {
+	spec := marketSpec(stage, headers)
+	spec.Path = "/api/v2/open/skills/" + url.PathEscape(id) + "/download/"
+	spec.HandleResponse = func(resp *http.Response) (any, error) {
+		temporary, err := filepath.EvalSymlinks(os.TempDir())
+		if err != nil {
+			return nil, err
+		}
+		temp, err := os.CreateTemp(temporary, "bk-cli-skill-*.zip")
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = os.Remove(temp.Name()) }()
+		defer func() { _ = temp.Close() }()
+		if resp.ContentLength > skillpkg.MaxDownloadSize {
+			return nil, skillpkg.ErrInvalidPackage
+		}
+		size, err := io.Copy(temp, io.LimitReader(resp.Body, skillpkg.MaxDownloadSize+1))
+		if err != nil {
+			return nil, err
+		}
+		if size > skillpkg.MaxDownloadSize {
+			return nil, skillpkg.ErrInvalidPackage
+		}
+		if err := temp.Close(); err != nil {
+			return nil, err
+		}
+		pkg, err := skillpkg.OpenZip(temp.Name())
+		if err != nil {
+			return nil, err
+		}
+		filename := downloadFilename(resp.Header.Get("Content-Disposition"), id, "")
+		version := ""
+		if strings.HasPrefix(filename, id+"-") && strings.HasSuffix(filename, ".zip") {
+			version = strings.TrimSuffix(strings.TrimPrefix(filename, id+"-"), ".zip")
+		}
+		return &acquiredMarketPackage{pkg: pkg, version: version}, nil
+	}
+	res, err := syslib.ExecuteRequest(runtime, spec)
+	if err != nil {
+		return nil, "", err
+	}
+	if res == nil || res.Envelope == nil || res.Envelope.Status != http.StatusOK {
+		status := 0
+		if res != nil && res.Envelope != nil {
+			status = res.Envelope.Status
+		}
+		if status == http.StatusNotFound {
+			return nil, "", output.UserError(
+				"skill_not_found",
+				"Skill/version not found, archived, gateway disabled or invisible to this tenant",
+				"Confirm skill_id with `bk-cli skills search`",
+			)
+		}
+		return nil, "", output.SystemError(
+			"skill_source_error",
+			"marketplace download failed",
+			"Check context, credentials, and network connectivity",
+		)
+	}
+	acquired, ok := res.Envelope.Data.(*acquiredMarketPackage)
+	if !ok || acquired == nil || acquired.pkg == nil {
+		return nil, "", output.SystemError("skill_source_error", "marketplace download returned empty package", "")
+	}
+	return acquired.pkg, acquired.version, nil
+}

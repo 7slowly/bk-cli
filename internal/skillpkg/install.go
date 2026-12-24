@@ -24,8 +24,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 )
 
@@ -59,6 +61,175 @@ func (p *Package) Install(dir string, force bool, source, version string) (Resul
 	return p.materialize(dir, force, &Metadata{Source: source, Version: version})
 }
 
+// Update replaces an existing tracked package in <dir>/<Name>. Without force,
+// the target must already exist, carry valid tracking metadata for the same
+// source, and match the recorded content hash on disk; identical version and
+// content returns StatusUnchanged. Local edits return ErrLocallyModified.
+func (p *Package) Update(dir string, force bool, source, version string) (Result, error) {
+	if strings.TrimSpace(source) == "" {
+		return Result{}, errors.New("install source must not be empty")
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.snapshot == nil {
+		return Result{}, os.ErrClosed
+	}
+	absolute, err := ExpandPath(dir)
+	if err != nil {
+		return Result{}, err
+	}
+	root, err := openDirectory(absolute, false)
+	if err != nil {
+		return Result{}, err
+	}
+	defer func() { _ = root.Close() }()
+	targetPath := filepath.Join(absolute, p.name)
+	info, err := root.Lstat(p.name)
+	if err != nil {
+		return Result{}, err
+	}
+	result := Result{Name: p.name, Path: targetPath, Hash: p.hash, Files: p.files}
+	if !force {
+		unchanged, verifyErr := p.verifyUpdatable(root, info, targetPath, source, version)
+		if verifyErr != nil {
+			return Result{}, verifyErr
+		}
+		if unchanged {
+			result.Status = StatusUnchanged
+			return result, nil
+		}
+	}
+	overwritten, err := p.stageAndPublish(root, targetPath, true, &Metadata{Source: source, Version: version})
+	if err != nil {
+		return Result{}, err
+	}
+	result.Overwritten = overwritten
+	result.Status = StatusUpdated
+	return result, nil
+}
+
+func (p *Package) verifyUpdatable(
+	root *os.Root,
+	info fs.FileInfo,
+	targetPath, source, version string,
+) (bool, error) {
+	childRoot, err := openChildDirectory(root, p.name, info)
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = childRoot.Close() }()
+	meta, err := readTrackedMetadata(childRoot, p.name, targetPath)
+	if err != nil {
+		return false, err
+	}
+	if meta.Source != source {
+		return false, fmt.Errorf("%w: expected %q, found %q", ErrSourceMismatch, source, meta.Source)
+	}
+	installed, err := snapshotLocal(childRoot, p.name, snapshotOptions{
+		excludeMetadata: true,
+		normalized:      true,
+	})
+	if err != nil {
+		return false, fmt.Errorf("%w: %s", ErrLocallyModified, targetPath)
+	}
+	installedHash := installed.hash
+	_ = installed.Close()
+	if installedHash != meta.Hash {
+		return false, fmt.Errorf("%w: %s", ErrLocallyModified, targetPath)
+	}
+	return meta.Version == version && installedHash == p.hash, nil
+}
+
+// ReadInstalled reads and validates the tracking metadata of <dir>/<name>.
+func ReadInstalled(dir, name string) (Metadata, error) {
+	if name == "" || strings.Contains(name, "/") {
+		return Metadata{}, invalid("skill name must be a single safe path component")
+	}
+	if _, err := safePackagePath(name, false); err != nil {
+		return Metadata{}, err
+	}
+	absolute, err := ExpandPath(dir)
+	if err != nil {
+		return Metadata{}, err
+	}
+	root, err := openDirectory(absolute, false)
+	if err != nil {
+		return Metadata{}, err
+	}
+	defer func() { _ = root.Close() }()
+	info, err := root.Lstat(name)
+	if err != nil {
+		return Metadata{}, err
+	}
+	childRoot, err := openChildDirectory(root, name, info)
+	if err != nil {
+		return Metadata{}, err
+	}
+	defer func() { _ = childRoot.Close() }()
+	return readTrackedMetadata(childRoot, name, filepath.Join(absolute, name))
+}
+
+// ListInstalled returns tracking metadata for all tracked skill directories directly
+// under dir, sorted by skill name. Missing dir returns an empty slice without error.
+func ListInstalled(dir string) ([]Metadata, error) {
+	absolute, err := ExpandPath(dir)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := os.Lstat(absolute); errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	root, err := openDirectory(absolute, false)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = root.Close() }()
+	dirFile, err := root.Open(".")
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = dirFile.Close() }()
+	entries, err := dirFile.ReadDir(-1)
+	if err != nil {
+		return nil, err
+	}
+	var items []Metadata
+	for _, entry := range entries {
+		name := entry.Name()
+		if strings.HasPrefix(name, ".") {
+			continue
+		}
+		info, err := root.Lstat(name)
+		if err != nil || !info.IsDir() {
+			continue
+		}
+		childRoot, err := openChildDirectory(root, name, info)
+		if err != nil {
+			continue
+		}
+		_, metaStatErr := childRoot.Lstat(MetadataFilename)
+		if errors.Is(metaStatErr, fs.ErrNotExist) {
+			_ = childRoot.Close()
+			continue
+		}
+		meta, metaErr := readMetadata(childRoot, name)
+		_ = childRoot.Close()
+		if metaErr != nil {
+			return nil, fmt.Errorf("read installed skill %q: %w", name, metaErr)
+		}
+		items = append(items, meta)
+	}
+	sort.Slice(items, func(i, j int) bool { return items[i].Name < items[j].Name })
+	return items, nil
+}
+
+func readTrackedMetadata(childRoot *os.Root, name, targetPath string) (Metadata, error) {
+	if _, err := childRoot.Lstat(MetadataFilename); errors.Is(err, fs.ErrNotExist) {
+		return Metadata{}, fmt.Errorf("%w: %s", ErrNotTracked, targetPath)
+	}
+	return readMetadata(childRoot, name)
+}
+
 func (p *Package) materialize(dir string, force bool, metadata *Metadata) (Result, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -88,19 +259,31 @@ func (p *Package) materialize(dir string, force bool, metadata *Metadata) (Resul
 	if exists && !force {
 		return Result{}, fmt.Errorf("%w: %s (use force to replace)", ErrTargetExists, result.Path)
 	}
-	stage, err := stageDirectory(root)
+	overwritten, err := p.stageAndPublish(root, result.Path, force, metadata)
 	if err != nil {
 		return Result{}, err
+	}
+	result.Overwritten = overwritten
+	if metadata != nil {
+		result.Status = StatusInstalled
+	}
+	return result, nil
+}
+
+func (p *Package) stageAndPublish(root *os.Root, targetPath string, force bool, metadata *Metadata) (bool, error) {
+	stage, err := stageDirectory(root)
+	if err != nil {
+		return false, err
 	}
 	defer func() { _ = root.RemoveAll(stage) }()
 	stageRoot, err := root.OpenRoot(stage)
 	if err != nil {
-		return Result{}, err
+		return false, err
 	}
 	writeErr := p.write(stageRoot)
 	if metadata != nil && writeErr == nil {
 		metadata.Name, metadata.Hash = p.name, p.hash
-		metadata.Target, metadata.Mode = result.Path, "install"
+		metadata.Target, metadata.Mode = targetPath, "install"
 		data, marshalErr := json.MarshalIndent(metadata, "", "  ")
 		if marshalErr != nil {
 			writeErr = marshalErr
@@ -113,17 +296,9 @@ func (p *Package) materialize(dir string, force bool, metadata *Metadata) (Resul
 	}
 	closeErr := stageRoot.Close()
 	if writeErr != nil || closeErr != nil {
-		return Result{}, errors.Join(writeErr, closeErr)
+		return false, errors.Join(writeErr, closeErr)
 	}
-	overwritten, err := replaceDirectory(root, stage, p.name, force, root.Rename)
-	if err != nil {
-		return Result{}, err
-	}
-	result.Overwritten = overwritten
-	if metadata != nil {
-		result.Status = StatusInstalled
-	}
-	return result, nil
+	return replaceDirectory(root, stage, p.name, force, root.Rename)
 }
 
 func (p *Package) write(root *os.Root) error {
@@ -264,7 +439,10 @@ func (p *Package) unchanged(parent *os.Root, expected Metadata) bool {
 		metadata.Hash != p.hash {
 		return false
 	}
-	installed, err := snapshotLocal(root, p.name, snapshotOptions{excludeMetadata: true})
+	installed, err := snapshotLocal(root, p.name, snapshotOptions{
+		excludeMetadata: true,
+		normalized:      p.normalized,
+	})
 	if err != nil {
 		return false
 	}
